@@ -2249,6 +2249,20 @@ var TIMEOUT_MS = 45000; // reduzido de 150s: em campo sem sinal, 150s (ou 300s c
 // 6 segundos e escolhido para ser tolerante com 4G ruim de lavoura sem
 // castigar o produtor: e curto o bastante para nao parecer travado, e longo
 // o bastante para nao mandar para a fila quem esta so com sinal fraco.
+// ── AVISAR O SERVIDOR QUANDO ALGO DA ERRADO NO CELULAR (10/12/2026) ──
+// Erro no celular nao aparece nos logs da Railway. Em 10/12 o servidor
+// respondeu em 8s e o iPhone ficou preso no spinner sem deixar rastro.
+// Agora o app manda um texto curto (nunca a foto) para /log-cliente.
+function avisarServidor(evento, detalhe){
+  try{
+    var cad=null; try{ cad=verificarCadastroInicial(); }catch(e){}
+    fetch("https://doutor-cafe-production.up.railway.app/log-cliente",{
+      method:"POST", headers:{"Content-Type":"application/json"}, keepalive:true,
+      body:JSON.stringify({ userId:(cad&&cad.userId)||"anonimo", evento:String(evento||""), detalhe:String(detalhe||"").slice(0,600), ua:navigator.userAgent })
+    }).catch(function(){});
+  }catch(e){}
+}
+
 function sondarConexao(callback) {
   if (!navigator.onLine) { callback(false); return; }
   var ctrl = new AbortController();
@@ -3129,7 +3143,18 @@ function processar(file, isVideo) {
                 } else {
                   diags=diagsSSE;
                 }
-                finalizarAnalise(diags);
+                // 10/12/2026: antes um erro aqui dentro caia no catch abaixo
+                // ("JSON incompleto") e sumia — o spinner ficava na tela para
+                // sempre. Agora o erro e avisado ao servidor e o laudo aparece
+                // do mesmo jeito.
+                try { finalizarAnalise(diags); }
+                catch(errFim){
+                  avisarServidor("erro_finalizar", (errFim&&errFim.stack)||String(errFim));
+                  try { pararDicasSpinner(); } catch(e2){}
+                  try { destravarAnalise(); } catch(e2){}
+                  document.getElementById("spinner").style.display="none";
+                  try { revelarDiagnosticosEmSequencia(diags,b64,isVideo,0); } catch(e3){ avisarServidor("erro_mostrar", (e3&&e3.stack)||String(e3)); mostrarErro(); }
+                }
               }
             } catch(e){ /* JSON incompleto — ignorar, virá no próximo chunk */ }
           });
@@ -3167,6 +3192,8 @@ function processar(file, isVideo) {
                   finalizarAnalise(diagsSSE);
                 });
               } else {
+                fimProcessado = true; clearTimeout(relogioAnaliseToda);
+                avisarServidor("stream_sem_fim", "conexao fechou sem o laudo");
                 destravarAnalise();
                 document.getElementById("spinner").style.display="none";
                 mostrarErro();
@@ -3183,7 +3210,40 @@ function processar(file, isVideo) {
             processarEventos(blocoCompleto);
           }
           ler();
-        }).catch(function(){});
+        }).catch(function(errLeitura){
+          // 10/12/2026: antes era catch vazio. Se a conexao caia no meio do
+          // stream (comum em 4G de lavoura e no Safari do iPhone), nada
+          // acontecia — nem laudo, nem erro, spinner eterno.
+          clearTimeout(relogioAnaliseToda);
+          if(fimProcessado) return;
+          avisarServidor("stream_caiu", (errLeitura&&errLeitura.message)||String(errLeitura));
+          desistirDaAnalise("A conexão caiu no meio da análise.");
+        });
+      }
+      // 10/12/2026: limite para a analise INTEIRA depois que o servidor
+      // respondeu. O servidor termina em ~8-12s; 45s so estoura se algo
+      // travou de verdade. Ai mostramos o que ja chegou (se chegou) ou
+      // guardamos a foto na fila — nunca spinner eterno.
+      var relogioAnaliseToda = setTimeout(function(){
+        if(fimProcessado) return;
+        avisarServidor("analise_passou_45s", "previas="+diagsSSE.length);
+        try { reader2.cancel(); } catch(e){}
+        desistirDaAnalise("A análise demorou demais.");
+      }, 45000);
+      function desistirDaAnalise(motivo){
+        if(fimProcessado) return;
+        if(diagsSSE.length>0){ try { finalizarAnalise(diagsSSE); return; } catch(e){} }
+        fimProcessado = true;
+        try { pararDicasSpinner(); } catch(e){}
+        try { destravarAnalise(); } catch(e){}
+        document.getElementById("spinner").style.display="none";
+        adicionarNaFila(b64,null,"folha",function(ok){
+          if(ok){
+            renderAreaHistorico();
+            document.getElementById("areaHistorico").scrollIntoView({behavior:"smooth",block:"start"});
+            alert(motivo+"\n\nSua foto está salva na fila, aqui embaixo — toque nela para tentar de novo.");
+          } else { mostrarErro(); }
+        });
       }
       ler();
     })
